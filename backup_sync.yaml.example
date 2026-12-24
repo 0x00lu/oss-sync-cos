@@ -1,0 +1,50 @@
+# =====================================================================
+# OSS -> COS 数据库备份同步 配置文件
+# 复制本文件为 backup_sync.yaml 后填入真实信息；backup_sync.yaml 不要提交 Git
+# =====================================================================
+
+# ---------- 发布系统数据库（只读账号） ----------
+release_db:
+  host: "10.0.0.10"
+  port: 3306
+  user: "readonly_user"
+  password: "xxxx"
+  database: "publish_db"
+
+# ---------- 阿里云 OSS（源，只读） ----------
+aliyun_oss:
+  access_key_id: "LTAIxxxx"
+  access_key_secret: "xxxx"
+  endpoint: "oss-cn-hangzhou.aliyuncs.com"
+  bucket: "your-oss-bucket"
+
+# ---------- 腾讯云 COS（目标，只写） ----------
+tencent_cos:
+  secret_id: "AKIDxxxx"
+  secret_key: "xxxx"
+  region: "ap-guangzhou"
+  bucket: "your-cos-bucket-1250000000"
+  cos_prefix: "polardb-backup"      # COS 根目录，留空则直接放库名目录
+
+# ---------- 线上数据库服务器白名单 + OSS 前缀映射 ----------
+# 只有发布表 db_server_ip 命中下面任一项，才参与同步；oss_prefix 用于拼 OSS 路径
+db_servers:
+  - db_server_ip: "10.0.0.11"
+    db_server_code: "polardb-03"
+    oss_prefix: "pc-testsdfsdfsdfsfdsfdsfd.rwlb.rds.aliyuncs.com-code-polardb-03"
+  - db_server_ip: "10.0.0.12"
+    db_server_code: "polardb-04"
+    oss_prefix: "pc-yyyy.rwlb.rds.aliyuncs.com-code-polardb-04"
+  # …线上在用的库服务器继续往下加
+
+# ---------- 备份文件时间与命名规则 ----------
+backup:
+  fixed_date: ""          # 留空=取运行当天；指定则形如 2025-03-05
+  offset_days: 0          # 0=当天, 1=昨天（备份隔日落地时用）
+  hour: 23                 # 文件名小时；不确定留空，走前缀匹配兜底取当天最新
+  file_suffix: ".sql.gz"
+
+# ---------- 钉钉告警（可选，留空则不发） ----------
+dingtalk:
+  webhook: ""
+  secret: ""

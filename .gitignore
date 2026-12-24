@@ -1,0 +1,29 @@
+# ---------- 配置文件（含密钥，禁止提交） ----------
+backup_sync.yaml
+*.yaml
+*.yml
+!*.yaml.example
+!*.yml.example
+.env
+.env.*
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.python-version
+
+# ---------- 运行日志与临时文件 ----------
+*.log
+logs/
+*.tmp
+*.bak
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

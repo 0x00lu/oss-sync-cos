@@ -1,0 +1,262 @@
+# OSS → COS 数据库备份跨云同步
+
+从发布系统数据库中筛出**生产环境、正常状态**的项目，按数据库服务器白名单过滤，将阿里云 OSS 上的数据库备份文件同步到腾讯云 COS，实现跨地域 / 跨云备份。
+
+## 一、工作流程
+
+
+
+```
+发布系统库（pub_project）
+   │  查询：deploy_type=0（生产）、invalid_status=0（正常）、db_name 非空
+   ▼
+项目列表（project_name / db_server_code / db_server_ip / db_name）
+   │  用 db_server_ip 匹配配置文件中的线上白名单
+   ▼
+命中白名单的项目 → 按 oss_prefix / db_name 组装 OSS 路径
+   │  精确文件名优先，找不到则按当天前缀兜底取最新一份
+   ▼
+OSS 流式读取 → 腾讯云 COS 写入 → 大小校验
+   ▼
+结果汇总（成功 / 跳过 / 失败），失败钉钉告警，退出码非 0
+```
+
+## 二、目录结构
+
+
+
+```
+new-chat/
+├── backup_sync.py            # 主脚本
+├── backup_sync.yaml.example  # 配置模板（复制为 backup_sync.yaml 后填真实信息）
+├── requirements.txt          # Python 依赖
+└── README.md
+```
+
+## 三、环境要求
+
+
+
+* Python 3.7 及以上
+
+* 能访问：发布系统 MySQL、阿里云 OSS、腾讯云 COS、（可选）钉钉机器人 webhook
+
+## 四、安装依赖
+
+
+
+```
+pip install -r requirements.txt
+```
+
+依赖说明：
+
+
+
+| 包                 | 用途               |
+| ----------------- | ---------------- |
+| PyMySQL           | 连接发布系统 MySQL（只读） |
+| oss2              | 读取阿里云 OSS 备份文件   |
+| cos-python-sdk-v5 | 写入腾讯云 COS        |
+| PyYAML            | 解析 YAML 配置       |
+
+## 五、配置
+
+
+
+```
+cp backup_sync.yaml.example backup_sync.yaml
+```
+
+编辑 `backup_sync.yaml`，各配置段说明如下。
+
+### 1. release\_db —— 发布系统数据库
+
+
+
+| 字段              | 说明                |
+| --------------- | ----------------- |
+| host / port     | 发布库地址、端口          |
+| user / password | **只读账号**，不要用高权限账号 |
+| database        | 发布库名              |
+
+### 2. aliyun\_oss —— 源端 OSS（只读）
+
+
+
+| 字段                                    | 说明                                               |
+| ------------------------------------- | ------------------------------------------------ |
+| access\_key\_id / access\_key\_secret | 阿里云密钥，子账号仅授 GetObject / ListBucket               |
+| endpoint                              | OSS 地域 endpoint，如 `oss-cn-hangzhou.aliyuncs.com` |
+| bucket                                | 源 bucket 名                                       |
+
+### 3. tencent\_cos —— 目标端 COS（只写）
+
+
+
+| 字段                       | 说明                                 |
+| ------------------------ | ---------------------------------- |
+| secret\_id / secret\_key | 腾讯云密钥，子账号仅授 PutObject / HeadObject |
+| region                   | COS 地域，如 `ap-guangzhou`            |
+| bucket                   | 目标 bucket（含 APPID 后缀）              |
+| cos\_prefix              | COS 落点根目录，留空则直接放库名目录               |
+
+### 4. db\_servers —— 线上库服务器白名单 + OSS 前缀映射
+
+只有发布表 `db_server_ip` 命中下列任一项的项目才参与同步：
+
+
+
+| 字段               | 说明                      |
+| ---------------- | ----------------------- |
+| db\_server\_ip   | 线上库服务器 IP（脚本自动去端口、去空格）  |
+| db\_server\_code | 库服务器编号，仅用于核对记录          |
+| oss\_prefix      | 对应 OSS 路径前缀，用于拼接源文件 key |
+
+OSS 源文件 key 拼接规则：
+
+
+
+```
+{oss_prefix}/{db_name}/{db_name}_{YYYY-MM-DD[-HH]}.sql.gz
+```
+
+### 5. backup —— 备份文件时间与命名
+
+
+
+| 字段           | 说明                             |
+| ------------ | ------------------------------ |
+| fixed\_date  | 固定备份日期，留空取运行当天；格式 `YYYY-MM-DD` |
+| offset\_days | 日期偏移，`0` 当天、`1` 昨天（备份隔日落地时用）   |
+| hour         | 文件名中的小时；一天多份备份时留空，走 “取当天最新” 兜底 |
+| file\_suffix | 备份文件后缀，默认 `.sql.gz`            |
+
+### 6. dingtalk —— 告警（可选）
+
+
+
+| 字段      | 说明                      |
+| ------- | ----------------------- |
+| webhook | 钉钉机器人 webhook 地址，留空不发告警 |
+| secret  | 机器人加签密钥                 |
+
+## 六、使用方法
+
+
+
+```
+# 1. 同步当天备份（默认）
+python3 backup_sync.py --config backup_sync.yaml
+
+# 2. 指定日期补同步
+python3 backup_sync.py --date 2025-03-05
+
+# 3. 覆盖 COS 上已存在的同名文件（默认已存在则跳过）
+python3 backup_sync.py --force
+```
+
+### 命令行参数
+
+
+
+| 参数         | 说明                                      |
+| ---------- | --------------------------------------- |
+| `--config` | 配置文件路径，默认 `backup_sync.yaml`            |
+| `--date`   | 指定备份日期 `YYYY-MM-DD`，覆盖配置里的 `fixed_date` |
+| `--force`  | COS 目标已存在也覆盖；默认跳过                       |
+
+## 七、定时任务（crontab）
+
+每三天晚上 11 点执行：
+
+
+
+```
+crontab -e
+```
+
+
+
+```
+0 23 */3 * * cd /opt/backup-sync && /usr/bin/python3 backup_sync.py --config backup_sync.yaml >> /var/log/oss2cos.log 2>&1
+```
+
+> 注意：
+> cron 环境变量不全，脚本内命令和路径尽量用绝对路径；
+> `*/3`
+>
+>  按日号触发，跨月时间隔可能不均匀；如需严格满 72 小时，在脚本内按上次执行时间戳判断；
+> 首次上线建议先手动跑通，再挂定时任务。
+
+## 八、数据库查询规则
+
+脚本对发布表 `pub_project` 的过滤条件：
+
+
+
+```
+SELECT project_code, project_name, db_server_code, db_server_ip, db_name
+FROM pub_project
+WHERE deploy_type = 0          -- 0：生产项目
+  AND invalid_status = 0       -- 0：正常（10：已作废）
+  AND db_name IS NOT NULL
+  AND db_name <> '';
+```
+
+
+
+* 表中的 `status` 字段未参与过滤；如需按状态再筛，在脚本 SQL 中追加条件即可。
+
+* `db_server_ip` 匹配白名单前会做归一化（去空格、去端口）。
+
+## 九、安全建议
+
+
+
+1. `backup_sync.yaml` 含密钥，服务器上执行 `chmod 600 backup_sync.yaml`，并将其加入 `.gitignore`，不要提交到代码仓库。
+
+2. 云上账号使用**最小权限子账号**：OSS 只读、COS 只写、发布库只读。
+
+3. 备份传输与存储按需要开启加密；异地 bucket 开启版本控制与访问审计。
+
+## 十、常见问题
+
+**Q：某个库提示 “未找到当天备份文件”？**
+
+
+
+* 先核对备份文件名日期、小时、后缀是否与配置 `backup` 一致；
+
+* 一天多份备份时把 `hour` 留空，让脚本按前缀取当天最新一份；
+
+* 确认该库服务器 IP 已正确加入 `db_servers` 白名单。
+
+**Q：OSS 前缀和数据库 IP 对不上怎么办？**
+
+
+
+* 前缀统一维护在 `db_servers.oss_prefix` 中，不要由 IP 猜测拼接；
+
+* 若 `db_server_code` 可直接推导出前缀，可在脚本中改为规则生成，无需逐条填写。
+
+**Q：备份文件是 GB 级，流式上传超时？**
+
+
+
+* 当前使用简单上传；大文件建议改为 COS 分片上传（multipart / `upload_file`），需要可在此脚本基础上改造。
+
+**Q：怎么确认备份真的可恢复？**
+
+
+
+* 脚本目前做了源 / 目标**大小校验**；建议定期在异地拉起实例做恢复演练，必要时补充行数或解压后完整性校验。
+
+## 十一、退出码
+
+
+
+| 退出码 | 含义            |
+| --- | ------------- |
+| 0   | 全部成功（含跳过项）    |
+| 1   | 存在失败项，已触发钉钉告警 |

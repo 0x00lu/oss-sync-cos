@@ -1,0 +1,14 @@
+# 运行环境：Python 3.7+
+# 安装：pip install -r requirements.txt
+
+# 发布系统数据库（MySQL）连接
+PyMySQL>=1.1.0
+
+# 阿里云 OSS：读取备份文件
+oss2>=2.18.0
+
+# 腾讯云 COS：写入备份文件
+cos-python-sdk-v5>=1.9.0
+
+# 配置文件解析
+PyYAML>=6.0
