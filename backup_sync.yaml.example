@@ -37,12 +37,26 @@ db_servers:
     oss_prefix: "pc-yyyy.rwlb.rds.aliyuncs.com-code-polardb-04"
   # …线上在用的库服务器继续往下加
 
-# ---------- 备份文件时间与命名规则 ----------
+# ---------- 备份文件时间、命名与并发 ----------
 backup:
   fixed_date: ""          # 留空=取运行当天；指定则形如 2025-03-05
   offset_days: 0          # 0=当天, 1=昨天（备份隔日落地时用）
   hour: 23                 # 文件名小时；不确定留空，走前缀匹配兜底取当天最新
   file_suffix: ".sql.gz"
+  # 备份文件名模板，可改；占位符：{db} {date} {hour} {suffix}
+  # {hour} 已含前导横线（hour=23 时为 "-23"，未配置时为空）
+  filename_pattern: "{db}_{date}{hour}{suffix}"
+  # OSS 源文件 key 模板，可改；占位符：{oss_prefix} {db} {filename}
+  oss_key_pattern: "{oss_prefix}/{db}/{filename}"
+  concurrency: 4          # 并发同步的任务数（命令行 -j/--concurrency 可覆盖）
+
+# ---------- 本地下载目录、清理与日志 ----------
+local:
+  download_dir: "/data/oss-sync-tmp"   # OSS 文件先下载到本机该目录，需可写、空间足够
+  filename_pattern: "{db}/{filename}"  # 本地落盘相对路径模板；占位符：{db} {filename} {date}
+  keep_files: false                    # false=同步完成后删除本地文件；true=保留下载文件
+  log_file: "/var/log/oss-sync/backup_sync.log"  # 日志文件，按天切割保留 30 天；留空只输出控制台
+  log_level: "INFO"                    # 日志级别：DEBUG / INFO / WARNING / ERROR
 
 # ---------- 钉钉告警（可选，留空则不发） ----------
 dingtalk:

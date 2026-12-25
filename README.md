@@ -13,10 +13,12 @@
 项目列表（project_name / db_server_code / db_server_ip / db_name）
    │  用 db_server_ip 匹配配置文件中的线上白名单
    ▼
-命中白名单的项目 → 按 oss_prefix / db_name 组装 OSS 路径
-   │  精确文件名优先，找不到则按当天前缀兜底取最新一份
+命中白名单的项目 → 按配置模板组装 OSS 路径（默认精确名优先，找不到按当天前缀兜底取最新）
+   │  并发数由配置 backup.concurrency 或 -j 指定
    ▼
-OSS 流式读取 → 腾讯云 COS 写入 → 大小校验
+下载 OSS 文件到本地可配置目录 → 上传腾讯云 COS → 大小校验（OSS / 本地 / COS 三方比对）
+   ▼
+清理本地下载文件 → 写日志（控制台 + 可选日志文件）
    ▼
 结果汇总（成功 / 跳过 / 失败），失败钉钉告警，退出码非 0
 ```
@@ -30,6 +32,7 @@ new-chat/
 ├── backup_sync.py            # 主脚本
 ├── backup_sync.yaml.example  # 配置模板（复制为 backup_sync.yaml 后填真实信息）
 ├── requirements.txt          # Python 依赖
+├── downloads/                # 默认本地下载目录（同步完成后自动清理，可配置到其他路径）
 └── README.md
 ```
 
@@ -113,26 +116,62 @@ cp backup_sync.yaml.example backup_sync.yaml
 | db\_server\_code | 库服务器编号，仅用于核对记录          |
 | oss\_prefix      | 对应 OSS 路径前缀，用于拼接源文件 key |
 
-OSS 源文件 key 拼接规则：
+OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 
 
 
 ```
-{oss_prefix}/{db_name}/{db_name}_{YYYY-MM-DD[-HH]}.sql.gz
+{oss_prefix}/{db_name}/{filename}
 ```
 
-### 5. backup —— 备份文件时间与命名
+其中 `filename` 由 `backup.filename_pattern` 生成，默认 `{db}_{YYYY-MM-DD[-HH]}{suffix}`。
+
+### 5. backup —— 备份文件时间、命名与并发
 
 
 
-| 字段           | 说明                             |
-| ------------ | ------------------------------ |
-| fixed\_date  | 固定备份日期，留空取运行当天；格式 `YYYY-MM-DD` |
-| offset\_days | 日期偏移，`0` 当天、`1` 昨天（备份隔日落地时用）   |
-| hour         | 文件名中的小时；一天多份备份时留空，走 “取当天最新” 兜底 |
-| file\_suffix | 备份文件后缀，默认 `.sql.gz`            |
+| 字段                | 说明                                                        |
+| ----------------- | --------------------------------------------------------- |
+| fixed\_date       | 固定备份日期，留空取运行当天；格式 `YYYY-MM-DD`                            |
+| offset\_days      | 日期偏移，`0` 当天、`1` 昨天（备份隔日落地时用）                              |
+| hour              | 文件名中的小时；一天多份备份时留空，走 “取当天最新” 兜底                            |
+| file\_suffix      | 备份文件后缀，默认 `.sql.gz`                                       |
+| filename\_pattern | 备份文件名模板，默认 `{db}_{date}{hour}{suffix}`                     |
+| oss\_key\_pattern | OSS 源文件 key 模板，默认 `{oss_prefix}/{db}/{filename}`           |
+| concurrency       | 并发同步任务数，默认 `4`；命令行 `-j` 可临时覆盖                             |
 
-### 6. dingtalk —— 告警（可选）
+`filename_pattern` 占位符：
+
+
+
+| 占位符       | 含义                                  |
+| --------- | ----------------------------------- |
+| `{db}`    | 数据库名                                |
+| `{date}`  | 日期 `YYYY-MM-DD`                     |
+| `{hour}`  | 小时，已含前导横线（如 `-23`）；`hour` 未配置时为空字符串 |
+| `{suffix}` | 文件后缀，取自 `file_suffix`               |
+
+示例：`filename_pattern: "{db}_{date}{hour}{suffix}"` → `shop_2025-03-05-23.sql.gz`；
+改成 `"{db}/{date}{hour}{suffix}"` 则按日期分子目录存放（需与 OSS 实际结构一致）。
+
+精确文件名找不到时，脚本仍按 `{oss_prefix}/{db}/{db}_{date}` 前缀兜底，取当天最新一份。
+
+### 6. local —— 本地下载目录、清理与日志
+
+
+
+| 字段                | 说明                                                    |
+| ----------------- | ----------------------------------------------------- |
+| download\_dir     | OSS 文件下载到本机的目录（绝对路径推荐），需可写且空间足够；默认 `./downloads`      |
+| filename\_pattern | 下载到本地的相对路径模板，默认 `{db}/{filename}`；占位符 `{db}` `{filename}` `{date}` |
+| keep\_files       | `false`（默认）同步完成后删除本地文件；`true` 保留下载文件便于排查               |
+| log\_file         | 日志文件路径，按天切割、保留 30 天；留空只输出到控制台                         |
+| log\_level        | 日志级别，默认 `INFO`，可设 `DEBUG` / `WARNING` / `ERROR`         |
+
+同步流程：**OSS 下载到本地 → 上传 COS → 大小校验（OSS / 本地 / COS）→ 清理本地文件**。
+日志会记录每个库的下载路径、上传的 COS key、字节数以及清理结果；失败项按 `ERROR` 记录并在汇总时告警。
+
+### 7. dingtalk —— 告警（可选）
 
 
 
@@ -154,6 +193,9 @@ python3 backup_sync.py --date 2025-03-05
 
 # 3. 覆盖 COS 上已存在的同名文件（默认已存在则跳过）
 python3 backup_sync.py --force
+
+# 4. 临时指定并发数（覆盖配置里的 backup.concurrency）
+python3 backup_sync.py -j 8
 ```
 
 ### 命令行参数
@@ -165,6 +207,7 @@ python3 backup_sync.py --force
 | `--config` | 配置文件路径，默认 `backup_sync.yaml`            |
 | `--date`   | 指定备份日期 `YYYY-MM-DD`，覆盖配置里的 `fixed_date` |
 | `--force`  | COS 目标已存在也覆盖；默认跳过                       |
+| `-j`, `--concurrency` | 并发同步数，覆盖配置里的 `backup.concurrency`    |
 
 ## 七、定时任务（crontab）
 
@@ -188,6 +231,7 @@ crontab -e
 >
 >  按日号触发，跨月时间隔可能不均匀；如需严格满 72 小时，在脚本内按上次执行时间戳判断；
 > 首次上线建议先手动跑通，再挂定时任务。
+> 日志已由脚本写入 `local.log_file`，上面的 `>>` 仅保留标准输出兜底，可省略。
 
 ## 八、数据库查询规则
 
@@ -220,6 +264,8 @@ WHERE deploy_type = 0          -- 0：生产项目
 
 3. 备份传输与存储按需要开启加密；异地 bucket 开启版本控制与访问审计。
 
+4. 本地下载目录 `local.download_dir` 存放的是明文备份，建议 `chmod 700` 并放在非系统盘 / 独立数据盘。
+
 ## 十、常见问题
 
 **Q：某个库提示 “未找到当天备份文件”？**
@@ -240,11 +286,21 @@ WHERE deploy_type = 0          -- 0：生产项目
 
 * 若 `db_server_code` 可直接推导出前缀，可在脚本中改为规则生成，无需逐条填写。
 
-**Q：备份文件是 GB 级，流式上传超时？**
+**Q：备份文件是 GB 级，本地下载目录会不会被占满？**
 
 
 
-* 当前使用简单上传；大文件建议改为 COS 分片上传（multipart / `upload_file`），需要可在此脚本基础上改造。
+* 默认每个文件同步完成后立即删除，只会短时占用“并发数 × 单文件大小”的磁盘空间；
+
+* 并发调大时相应预留更多空间，或把 `local.download_dir` 指向大盘目录；
+
+* 若设置 `keep_files: true` 需自行定期清理该目录。
+
+**Q：下载到一半进程被 kill，本地残留文件怎么办？**
+
+
+
+* 残留文件不会自动删除，可直接清空 `download_dir`（脚本只删除本次任务的下载路径，不会清理目录内其他文件）。
 
 **Q：怎么确认备份真的可恢复？**
 

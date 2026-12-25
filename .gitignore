@@ -16,9 +16,10 @@ venv/
 env/
 .python-version
 
-# ---------- 运行日志与临时文件 ----------
+# ---------- 运行日志、下载缓存与临时文件 ----------
 *.log
 logs/
+downloads/
 *.tmp
 *.bak
 

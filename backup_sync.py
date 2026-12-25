@@ -7,7 +7,8 @@
   1. 连发布系统库，查出 deploy_type=0（生产）、invalid_status=0（正常）的项目；
   2. 用 db_server_ip 匹配配置文件里的线上白名单，命中才参与同步；
   3. 按 oss_prefix / db_name 组装 OSS 备份文件路径；
-  4. 流式拷贝到腾讯云 COS，并做大小校验；失败汇总后钉钉告警。
+  4. 下载到本地可配置目录（local.download_dir），再上传腾讯云 COS 并做大小校验；
+  5. 同步完成后清理本地文件，过程写入日志（可选文件日志）；失败汇总后钉钉告警。
 """
 import os
 import sys
@@ -17,10 +18,14 @@ import base64
 import hashlib
 import json
 import time
+import logging
+import logging.handlers
 import urllib.parse
 import urllib.request
 import argparse
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from itertools import repeat
 
 import pymysql
 import oss2
@@ -31,6 +36,52 @@ from qcloud_cos import CosConfig, CosS3Client
 def load_config(path):
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def setup_logging(cfg):
+    """控制台 + 可选日志文件输出；日志文件按天切割，保留 30 天"""
+    local = cfg.get("local") or {}
+    log = logging.getLogger("oss_sync")
+    if log.handlers:
+        return log
+    level = str(local.get("log_level", "INFO")).upper()
+    log.setLevel(getattr(logging, level, logging.INFO))
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s")
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    log.addHandler(sh)
+
+    log_file = local.get("log_file")
+    if log_file:
+        log_path = os.path.abspath(log_file)
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        fh = logging.handlers.TimedRotatingFileHandler(
+            log_path, when="midnight", backupCount=30, encoding="utf-8")
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+    return log
+
+
+def prepare_download_dir(cfg):
+    """创建并返回本地下载目录（绝对路径）"""
+    d = (cfg.get("local") or {}).get("download_dir") or "downloads"
+    path = os.path.abspath(d)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def build_local_path(cfg, download_dir, db, filename, date_str):
+    """本地落盘路径：默认 {db}/{filename}，避免不同库同名文件互相覆盖"""
+    pattern = (cfg.get("local") or {}).get("filename_pattern") or "{db}/{filename}"
+    rel = pattern.format(db=db, filename=filename, date=date_str)
+    path = os.path.abspath(os.path.join(download_dir, rel))
+    # 模板写错时避免把文件写到下载目录之外
+    if os.path.normcase(os.path.commonpath([download_dir, path])) != os.path.normcase(download_dir):
+        raise ValueError(f"本地路径超出下载目录: {path}")
+    return path
 
 
 def normalize_ip(ip):
@@ -65,20 +116,147 @@ def resolve_date(cfg, args):
     return datetime.now() - timedelta(days=offset)
 
 
+def resolve_workers(cfg, args):
+    """并发数：命令行优先，其次配置 backup.concurrency，默认 4"""
+    n = args.concurrency or (cfg.get("backup") or {}).get("concurrency", 4)
+    try:
+        return max(1, int(n))
+    except (TypeError, ValueError):
+        return 1
+
+
+def build_filename(cfg, db, date_str):
+    """按 backup.filename_pattern 生成 OSS 上的备份文件名
+    支持占位符：{db} 库名、{date} 日期、{hour} 已含前导横线（如 -23，未配置时为空）、{suffix} 后缀
+    """
+    b = cfg.get("backup") or {}
+    hour = b.get("hour")
+    hour_str = f"-{hour:02d}" if hour is not None else ""
+    suffix = b.get("file_suffix", ".sql.gz")
+    pattern = b.get("filename_pattern") or "{db}_{date}{hour}{suffix}"
+    return pattern.format(db=db, date=date_str, hour=hour_str, suffix=suffix)
+
+
+def build_oss_key(cfg, oss_prefix, db, filename):
+    """按 backup.oss_key_pattern 生成 OSS 源文件 key，默认 {oss_prefix}/{db}/{filename}"""
+    pattern = (cfg.get("backup") or {}).get("oss_key_pattern") or "{oss_prefix}/{db}/{filename}"
+    return pattern.format(oss_prefix=oss_prefix, db=db, filename=filename).strip("/")
+
+
+def sync_one_project(p, ctx):
+    """同步单个项目，返回 (状态, 描述)；状态为 success / skip / fail"""
+    cfg = ctx["cfg"]
+    date_str = ctx["date_str"]
+    db = (p.get("db_name") or "").strip()
+    pname = p.get("project_name") or p.get("project_code") or ""
+    tag = f"[{pname}/{db}]"
+    raw_ip = p.get("db_server_ip")
+    ip = normalize_ip(raw_ip)
+
+    # 1) 白名单过滤：不在配置里的库服务器跳过
+    wl = ctx["whitelist"].get(ip)
+    if not wl:
+        return "skip", f"{tag} db_server_ip={raw_ip} 不在白名单，跳过"
+    oss_prefix = wl["oss_prefix"]
+
+    # 2) 每个任务独立客户端，避免多线程共享连接池
+    oss_cfg = cfg["aliyun_oss"]
+    oss_bucket = oss2.Bucket(
+        oss2.Auth(oss_cfg["access_key_id"], oss_cfg["access_key_secret"]),
+        oss_cfg["endpoint"], oss_cfg["bucket"])
+    cos_cfg = cfg["tencent_cos"]
+    cos_client = CosS3Client(CosConfig(Region=cos_cfg["region"],
+                                       SecretId=cos_cfg["secret_id"],
+                                       SecretKey=cos_cfg["secret_key"]))
+    cos_bucket = cos_cfg["bucket"]
+    cos_root = (cos_cfg.get("cos_prefix") or "").strip("/")
+
+    # 3) 组装 OSS key：精确名优先，找不到再按当天前缀兜底取最新
+    filename = build_filename(cfg, db, date_str)
+    suffix = (cfg.get("backup") or {}).get("file_suffix", ".sql.gz")
+    source_key = None
+    try:
+        exact_key = build_oss_key(cfg, oss_prefix, db, filename)
+        if oss_bucket.object_exists(exact_key):
+            source_key = exact_key
+        else:
+            list_prefix = f"{oss_prefix}/{db}/{db}_{date_str}"
+            files = [o.key for o in oss2.ObjectIteratorV2(
+                oss_bucket, prefix=list_prefix) if o.key.endswith(suffix)]
+            if files:
+                source_key = sorted(files)[-1]
+    except Exception as e:
+        return "fail", f"{tag} 列举 OSS 失败: {e}"
+
+    if not source_key:
+        return "fail", f"{tag} 未找到 {date_str} 的备份文件 (ip={ip})"
+
+    filename = source_key.rsplit("/", 1)[-1]
+    cos_key = f"{cos_root}/{db}/{filename}".strip("/")
+    log = logging.getLogger("oss_sync")
+    local_cfg = cfg.get("local") or {}
+
+    # 4) 下载到本地 -> 上传 COS -> 校验 -> 清理
+    try:
+        local_path = build_local_path(cfg, ctx["download_dir"], db, filename, date_str)
+        local_dir = os.path.dirname(local_path)
+        if local_dir:
+            os.makedirs(local_dir, exist_ok=True)
+    except (OSError, ValueError) as e:
+        return "fail", f"{tag} 准备本地目录失败: {e}"
+
+    try:
+        if not ctx["force"] and cos_client.object_exists(Bucket=cos_bucket, Key=cos_key):
+            return "skip", f"{tag} COS 已存在，跳过: {cos_key}"
+
+        meta = oss_bucket.head_object(source_key)
+        oss_size = int(meta.content_length)
+        oss_bucket.get_object_to_file(source_key, local_path)
+        local_size = os.path.getsize(local_path)
+        log.info("%s 已下载到本地: %s (%d bytes)", tag, local_path, local_size)
+        if local_size != oss_size:
+            return "fail", f"{tag} 下载大小不一致: OSS={oss_size} 本地={local_size}"
+
+        with open(local_path, "rb") as f:
+            cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
+                                  Body=f, ContentLength=local_size)
+
+        cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
+        if int(cos_head["Content-Length"]) != local_size:
+            return "fail", (f"{tag} 大小不一致: 本地={local_size} "
+                            f"COS={cos_head['Content-Length']}")
+        log.info("%s 已上传到 COS: %s (%d bytes)", tag, cos_key, local_size)
+        return "success", f"{tag} 成功: {filename} ({local_size} bytes)"
+    except Exception as e:
+        return "fail", f"{tag} 同步失败: {e}"
+    finally:
+        # 5) 清理本地文件（keep_files=true 时保留，便于排查）
+        if not local_cfg.get("keep_files", False):
+            try:
+                os.remove(local_path)
+                log.info("%s 已清理本地文件: %s", tag, local_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.warning("%s 清理本地文件失败: %s (%s)", tag, local_path, e)
+
+
 # ---------- 主流程 ----------
 def main():
     ap = argparse.ArgumentParser(description="OSS 备份同步到腾讯 COS")
     ap.add_argument("--config", default="backup_sync.yaml", help="配置文件路径")
     ap.add_argument("--date", help="指定日期 YYYY-MM-DD，覆盖配置")
     ap.add_argument("--force", action="store_true", help="COS 已存在也覆盖")
+    ap.add_argument("-j", "--concurrency", type=int,
+                    help="并发同步数，覆盖配置里的 backup.concurrency")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    log = setup_logging(cfg)
     run_dt = resolve_date(cfg, args)
     date_str = run_dt.strftime("%Y-%m-%d")
-    hour = cfg["backup"].get("hour")
-    hour_str = f"-{hour:02d}" if hour is not None else ""
-    suffix = cfg["backup"].get("file_suffix", ".sql.gz")
+    workers = resolve_workers(cfg, args)
+    download_dir = prepare_download_dir(cfg)
 
     # 白名单：归一化 ip -> {code, oss_prefix}
     whitelist = {}
@@ -109,91 +287,38 @@ def main():
     finally:
         conn.close()
 
-    print(f"发布库查询到生产正常项目 {len(projects)} 个")
+    log.info("发布库查询到生产正常项目 %d 个，下载目录 %s，并发 %d",
+             len(projects), download_dir, workers)
 
-    # 2) 初始化 OSS / COS
-    oss_auth = oss2.Auth(cfg["aliyun_oss"]["access_key_id"],
-                         cfg["aliyun_oss"]["access_key_secret"])
-    oss_bucket = oss2.Bucket(oss_auth, cfg["aliyun_oss"]["endpoint"],
-                             cfg["aliyun_oss"]["bucket"])
-
-    cos_cfg = CosConfig(Region=cfg["tencent_cos"]["region"],
-                        SecretId=cfg["tencent_cos"]["secret_id"],
-                        SecretKey=cfg["tencent_cos"]["secret_key"])
-    cos_client = CosS3Client(cos_cfg)
-    cos_bucket = cfg["tencent_cos"]["bucket"]
-    cos_root = cfg["tencent_cos"].get("cos_prefix", "").strip("/")
-
+    # 2) 并发同步：每个项目一个任务，结果按项目顺序返回
+    ctx = {"cfg": cfg, "date_str": date_str, "whitelist": whitelist,
+           "force": args.force, "download_dir": download_dir}
     results, skipped, failures = [], [], []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = list(pool.map(sync_one_project, projects, repeat(ctx)))
 
-    for p in projects:
-        db = p["db_name"].strip()
-        raw_ip = p["db_server_ip"]
-        ip = normalize_ip(raw_ip)
-        pname = p.get("project_name", p.get("project_code", ""))
+    for status, msg in outcomes:
+        if status == "success":
+            results.append(msg)
+        elif status == "skip":
+            skipped.append(msg)
+        else:
+            failures.append(msg)
 
-        # 3) 白名单过滤：不在配置里的库服务器跳过
-        if ip not in whitelist:
-            skipped.append(f"[{pname}] db_server_ip={raw_ip} 不在白名单，跳过")
-            continue
-
-        oss_prefix = whitelist[ip]["oss_prefix"]
-
-        # 4) 组装 OSS key：精确名优先，找不到再按当天前缀兜底取最新
-        exact_name = f"{db}_{date_str}{hour_str}{suffix}"
-        exact_key = f"{oss_prefix}/{db}/{exact_name}"
-        source_key = None
-        try:
-            if oss_bucket.object_exists(exact_key):
-                source_key = exact_key
-            else:
-                list_prefix = f"{oss_prefix}/{db}/{db}_{date_str}"
-                files = [o.key for o in oss2.ObjectIteratorV2(
-                    oss_bucket, prefix=list_prefix) if o.key.endswith(suffix)]
-                if files:
-                    source_key = sorted(files)[-1]
-        except Exception as e:
-            failures.append(f"[{pname}/{db}] 列举 OSS 失败: {e}")
-            continue
-
-        if not source_key:
-            failures.append(f"[{pname}/{db}] 未找到 {date_str} 的备份文件 (ip={ip})")
-            continue
-
-        filename = source_key.rsplit("/", 1)[-1]
-        cos_key = f"{cos_root}/{db}/{filename}".strip("/")
-
-        # 5) 同步到 COS
-        try:
-            if not args.force and cos_client.object_exists(Bucket=cos_bucket, Key=cos_key):
-                skipped.append(f"[{pname}/{db}] COS 已存在，跳过: {cos_key}")
-                continue
-
-            meta = oss_bucket.head_object(source_key)
-            stream = oss_bucket.get_object(source_key)
-            cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
-                                  Body=stream, ContentLength=int(meta.content_length))
-
-            cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
-            if int(cos_head["Content-Length"]) != int(meta.content_length):
-                failures.append(f"[{pname}/{db}] 大小不一致: OSS={meta.content_length} COS={cos_head['Content-Length']}")
-            else:
-                results.append(f"[{pname}/{db}] 成功: {filename} ({meta.content_length} bytes)")
-        except Exception as e:
-            failures.append(f"[{pname}/{db}] 同步失败: {e}")
-
-    # 6) 汇总
-    print("=" * 60)
+    # 3) 汇总
+    log.info("=" * 60)
     for r in results:
-        print(r)
+        log.info(r)
     if skipped:
-        print("-" * 60)
+        log.info("-" * 60)
         for s in skipped:
-            print(s)
+            log.info(s)
     if failures:
-        print("-" * 60)
+        log.error("-" * 60)
         for f_ in failures:
-            print(f_)
+            log.error(f_)
+        log.error("同步结束：成功 %d，跳过 %d，失败 %d",
+                  len(results), len(skipped), len(failures))
         dt = cfg["dingtalk"]
         send_dingtalk(dt.get("webhook", ""), dt.get("secret", ""),
                       "OSS→COS 备份同步有失败",
@@ -203,7 +328,7 @@ def main():
     send_dingtalk(cfg["dingtalk"].get("webhook", ""), cfg["dingtalk"].get("secret", ""),
                   "OSS→COS 备份同步完成",
                   f"成功 {len(results)}，跳过 {len(skipped)}，失败 0")
-    print(f"\n全部完成：成功 {len(results)}，跳过 {len(skipped)}")
+    log.info("全部完成：成功 %d，跳过 %d", len(results), len(skipped))
 
 
 if __name__ == "__main__":
