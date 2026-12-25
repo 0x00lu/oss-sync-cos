@@ -7,11 +7,12 @@
 
 
 ```
-发布系统库（pub_project）
-   │  查询：deploy_type=0（生产）、invalid_status=0（正常）、db_name 非空
+项目列表（project_code / project_name / db_server_code / db_server_ip / db_name）
+   │  优先读本地缓存 project_cache.json（cache_days 内直接复用，不连库）
+   │  仅缓存缺失 / 过期 / 加 --refresh-projects 时查发布库：
+   │    发布系统库（pub_project），deploy_type=0（生产）、invalid_status=0（正常）、db_name 非空
    ▼
-项目列表（project_name / db_server_code / db_server_ip / db_name）
-   │  用 db_server_ip 匹配配置文件中的线上白名单
+用 db_server_ip 匹配配置文件中的线上白名单
    ▼
 命中白名单的项目 → 按配置模板组装 OSS 路径（默认精确名优先，找不到按当天前缀兜底取最新）
    │  并发数由配置 backup.concurrency 或 -j 指定
@@ -77,11 +78,15 @@ cp backup_sync.yaml.example backup_sync.yaml
 
 
 
-| 字段              | 说明                |
-| --------------- | ----------------- |
-| host / port     | 发布库地址、端口          |
-| user / password | **只读账号**，不要用高权限账号 |
-| database        | 发布库名              |
+| 字段              | 说明                                         |
+| --------------- | ------------------------------------------ |
+| host / port     | 发布库地址、端口                                   |
+| user / password | **只读账号**，不要用高权限账号                          |
+| database        | 发布库名                                       |
+| cache\_file     | 项目列表本地缓存文件，默认 `project_cache.json`（相对运行目录） |
+| cache\_days     | 缓存有效期（天），默认 `7`；`0` 表示每次都查库                |
+
+项目列表的取值顺序：**缓存未过期 → 直接读缓存（不连库）**；缓存缺失 / 过期 / 加 `--refresh-projects` 时才查发布库，并把结果写回缓存。
 
 ### 2. aliyun\_oss —— 源端 OSS（只读）
 
@@ -196,6 +201,9 @@ python3 backup_sync.py --force
 
 # 4. 临时指定并发数（覆盖配置里的 backup.concurrency）
 python3 backup_sync.py -j 8
+
+# 5. 强制刷新项目列表缓存（新增/下线项目后立刻生效）
+python3 backup_sync.py --refresh-projects
 ```
 
 ### 命令行参数
@@ -208,6 +216,7 @@ python3 backup_sync.py -j 8
 | `--date`   | 指定备份日期 `YYYY-MM-DD`，覆盖配置里的 `fixed_date` |
 | `--force`  | COS 目标已存在也覆盖；默认跳过                       |
 | `-j`, `--concurrency` | 并发同步数，覆盖配置里的 `backup.concurrency`    |
+| `--refresh-projects` | 忽略本地项目缓存，强制重新查询发布库                |
 
 ## 七、定时任务（crontab）
 
@@ -253,6 +262,9 @@ WHERE deploy_type = 0          -- 0：生产项目
 * 表中的 `status` 字段未参与过滤；如需按状态再筛，在脚本 SQL 中追加条件即可。
 
 * `db_server_ip` 匹配白名单前会做归一化（去空格、去端口）。
+
+* 查询结果会缓存到 `release_db.cache_file`（默认 `project_cache.json`），`cache_days` 天内重复运行不再连库；
+  需要立刻感知新增 / 下线项目时，运行一次 `python3 backup_sync.py --refresh-projects` 即可刷新缓存。
 
 ## 九、安全建议
 

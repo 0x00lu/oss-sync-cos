@@ -4,7 +4,8 @@
 发布系统活跃项目备份：阿里云 OSS -> 腾讯云 COS 同步
 
 流程：
-  1. 连发布系统库，查出 deploy_type=0（生产）、invalid_status=0（正常）的项目；
+  1. 取项目列表：优先本地缓存（release_db.cache_days 内有效），必要时查发布库
+     （deploy_type=0 生产、invalid_status=0 正常、db_name 非空）；
   2. 用 db_server_ip 匹配配置文件里的线上白名单，命中才参与同步；
   3. 按 oss_prefix / db_name 组装 OSS 备份文件路径；
   4. 下载到本地可配置目录（local.download_dir），再上传腾讯云 COS 并做大小校验；
@@ -114,6 +115,64 @@ def resolve_date(cfg, args):
         return datetime.strptime(cfg["backup"]["fixed_date"], "%Y-%m-%d")
     offset = cfg["backup"].get("offset_days", 0)
     return datetime.now() - timedelta(days=offset)
+
+
+def query_projects(rd):
+    """查发布库：生产 + 正常 + 库名非空，只查一次"""
+    conn = pymysql.connect(host=rd["host"], port=rd["port"], user=rd["user"],
+                          password=rd["password"], database=rd["database"],
+                          charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT project_code, project_name, db_server_code, db_server_ip, db_name
+                FROM pub_project
+                WHERE deploy_type = 0
+                  AND invalid_status = 0
+                  AND db_name IS NOT NULL
+                  AND db_name <> ''
+                """
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def load_projects(cfg, args, log):
+    """取项目列表：缓存未过期直接用，缓存缺失/过期/强制刷新时才查发布库"""
+    rd = cfg["release_db"]
+    cache_file = rd.get("cache_file") or "project_cache.json"
+    cache_days = float(rd.get("cache_days", 7) or 0)
+    cache_path = os.path.abspath(cache_file)
+
+    if not args.refresh_projects and cache_days > 0:
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cached = json.load(f)
+            age_days = (time.time() - float(cached["fetched_at"])) / 86400
+            if age_days <= cache_days:
+                log.info("使用项目缓存 %s：%d 个项目，%.1f 天前查询（有效期 %g 天）",
+                         cache_path, len(cached["projects"]), age_days, cache_days)
+                return cached["projects"]
+            log.info("项目缓存已过期（%.1f 天 > %g 天），重新查询发布库",
+                     age_days, cache_days)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("读取项目缓存失败，重新查询发布库: %s", e)
+
+    projects = query_projects(rd)
+    try:
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump({"fetched_at": time.time(),
+                       "fetched_at_str": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                       "projects": projects},
+                      f, ensure_ascii=False, indent=2)
+        log.info("已查询发布库 %d 个项目，缓存到 %s", len(projects), cache_path)
+    except OSError as e:
+        log.warning("写入项目缓存失败（本次仍使用查询结果）: %s", e)
+    return projects
 
 
 def resolve_workers(cfg, args):
@@ -249,6 +308,8 @@ def main():
     ap.add_argument("--force", action="store_true", help="COS 已存在也覆盖")
     ap.add_argument("-j", "--concurrency", type=int,
                     help="并发同步数，覆盖配置里的 backup.concurrency")
+    ap.add_argument("--refresh-projects", action="store_true",
+                    help="忽略本地项目缓存，强制重新查询发布库")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -266,28 +327,10 @@ def main():
             "oss_prefix": s["oss_prefix"].strip("/"),
         }
 
-    # 1) 查发布系统库：生产 + 正常 + 库名非空
-    rd = cfg["release_db"]
-    conn = pymysql.connect(host=rd["host"], port=rd["port"], user=rd["user"],
-                          password=rd["password"], database=rd["database"],
-                          charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor)
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT project_code, project_name, db_server_code, db_server_ip, db_name
-                FROM pub_project
-                WHERE deploy_type = 0
-                  AND invalid_status = 0
-                  AND db_name IS NOT NULL
-                  AND db_name <> ''
-                """
-            )
-            projects = cur.fetchall()
-    finally:
-        conn.close()
+    # 1) 取项目列表：优先本地缓存，必要时才查发布库
+    projects = load_projects(cfg, args, log)
 
-    log.info("发布库查询到生产正常项目 %d 个，下载目录 %s，并发 %d",
+    log.info("待同步候选项目 %d 个，下载目录 %s，并发 %d",
              len(projects), download_dir, workers)
 
     # 2) 并发同步：每个项目一个任务，结果按项目顺序返回

@@ -10,6 +10,8 @@ release_db:
   user: "readonly_user"
   password: "xxxx"
   database: "publish_db"
+  cache_file: "project_cache.json"  # 项目列表本地缓存文件（相对路径按运行目录）
+  cache_days: 7                     # 缓存有效期（天）；0=每次都查库；--refresh-projects 强制刷新
 
 # ---------- 阿里云 OSS（源，只读） ----------
 aliyun_oss:
