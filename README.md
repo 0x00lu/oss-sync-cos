@@ -17,7 +17,7 @@
 命中白名单的项目 → 按配置模板组装 OSS 路径（默认精确名优先，找不到按当天前缀兜底取最新）
    │  并发数由配置 backup.concurrency 或 -j 指定
    ▼
-下载 OSS 文件到本地可配置目录 → 上传腾讯云 COS → 大小校验（OSS / 本地 / COS 三方比对）
+下载 OSS 文件到本地可配置目录 → 上传腾讯云 COS（key 与 OSS 完全一致）→ 大小校验（OSS / 本地 / COS 三方比对）
    ▼
 清理本地下载文件 → 写日志（控制台 + 可选日志文件）
    ▼
@@ -107,7 +107,17 @@ cp backup_sync.yaml.example backup_sync.yaml
 | secret\_id / secret\_key | 腾讯云密钥，子账号仅授 PutObject / HeadObject |
 | region                   | COS 地域，如 `ap-guangzhou`            |
 | bucket                   | 目标 bucket（含 APPID 后缀）              |
-| cos\_prefix              | COS 落点根目录，留空则直接放库名目录               |
+
+COS 落点 **key 与 OSS 源 key 完全一致，只有 bucket 不同**，例如：
+
+
+
+```
+OSS: oss://source-bucket/{oss_prefix}/{db}/{filename}
+COS: cos://target-bucket/{oss_prefix}/{db}/{filename}
+```
+
+因为路径保持一致，COS 的 bucket 需要能容纳 OSS 里 `oss_prefix` 那一层目录（无需预先建目录，对象存储按 key 自动成层）。
 
 ### 4. db\_servers —— 线上库服务器白名单 + OSS 前缀映射
 

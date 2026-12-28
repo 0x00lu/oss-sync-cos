@@ -228,7 +228,6 @@ def sync_one_project(p, ctx):
                                        SecretId=cos_cfg["secret_id"],
                                        SecretKey=cos_cfg["secret_key"]))
     cos_bucket = cos_cfg["bucket"]
-    cos_root = (cos_cfg.get("cos_prefix") or "").strip("/")
 
     # 3) 组装 OSS key：精确名优先，找不到再按当天前缀兜底取最新
     filename = build_filename(cfg, db, date_str)
@@ -251,7 +250,8 @@ def sync_one_project(p, ctx):
         return "fail", f"{tag} 未找到 {date_str} 的备份文件 (ip={ip})"
 
     filename = source_key.rsplit("/", 1)[-1]
-    cos_key = f"{cos_root}/{db}/{filename}".strip("/")
+    # COS 路径与 OSS 完全一致，只有 bucket 不同
+    cos_key = source_key.strip("/")
     log = logging.getLogger("oss_sync")
     local_cfg = cfg.get("local") or {}
     log.info("%s OSS 源路径: oss://%s/%s", tag, oss_bucket.bucket_name, source_key)

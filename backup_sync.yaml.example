@@ -25,8 +25,7 @@ tencent_cos:
   secret_id: "AKIDxxxx"
   secret_key: "xxxx"
   region: "ap-guangzhou"
-  bucket: "your-cos-bucket-1250000000"
-  cos_prefix: "polardb-backup"      # COS 根目录，留空则直接放库名目录
+  bucket: "your-cos-bucket-1250000000"  # COS 落点路径与 OSS 完全一致（仅 bucket 不同），无需另配前缀
 
 # ---------- 线上数据库服务器白名单 + OSS 前缀映射 ----------
 # 只有发布表 db_server_ip 命中下面任一项，才参与同步；oss_prefix 用于拼 OSS 路径
