@@ -174,7 +174,8 @@ OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 | log\_level        | 日志级别，默认 `INFO`，可设 `DEBUG` / `WARNING` / `ERROR`         |
 
 同步流程：**OSS 下载到本地 → 上传 COS → 大小校验（OSS / 本地 / COS）→ 清理本地文件**。
-日志会记录每个库的下载路径、上传的 COS key、字节数以及清理结果；失败项按 `ERROR` 记录并在汇总时告警。
+日志会打印每个库的 **OSS 源路径 `oss://bucket/key`** 与 **COS 目标路径 `cos://bucket/key`**，
+以及本地下载路径、字节数和清理结果；失败项按 `ERROR` 记录并在汇总时告警。
 
 ### 7. dingtalk —— 告警（可选）
 

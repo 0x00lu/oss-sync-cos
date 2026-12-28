@@ -254,6 +254,8 @@ def sync_one_project(p, ctx):
     cos_key = f"{cos_root}/{db}/{filename}".strip("/")
     log = logging.getLogger("oss_sync")
     local_cfg = cfg.get("local") or {}
+    log.info("%s OSS 源路径: oss://%s/%s", tag, oss_bucket.bucket_name, source_key)
+    log.info("%s COS 目标路径: cos://%s/%s", tag, cos_bucket, cos_key)
 
     # 4) 下载到本地 -> 上传 COS -> 校验 -> 清理
     try:
@@ -284,7 +286,7 @@ def sync_one_project(p, ctx):
         if int(cos_head["Content-Length"]) != local_size:
             return "fail", (f"{tag} 大小不一致: 本地={local_size} "
                             f"COS={cos_head['Content-Length']}")
-        log.info("%s 已上传到 COS: %s (%d bytes)", tag, cos_key, local_size)
+        log.info("%s 已上传到 COS 并校验通过 (%d bytes)", tag, local_size)
         return "success", f"{tag} 成功: {filename} ({local_size} bytes)"
     except Exception as e:
         return "fail", f"{tag} 同步失败: {e}"
