@@ -167,8 +167,9 @@ OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 | concurrency       | 并发同步任务数，默认 `4`；命令行 `-j` 可临时覆盖                             |
 | max\_consecutive\_failures | 连续失败熔断阈值，默认 `5`；`0` 关闭熔断                            |
 
-熔断规则：**连续**失败（中间有成功会清零）达到阈值时判定为全局故障，剩余项目不再访问 OSS/COS，
+熔断规则：**连续**失败（中间有成功会清零）达到阈值时判定为全局故障，剩余**白名单内**项目不再访问 OSS/COS，
 立即停止后续同步、钉钉发送熔断告警，并以退出码 `2` 结束；并发场景下已在执行的任务会跑完当前文件。
+白名单外的项目不计入熔断，仍按“跳过”记录日志。熔断日志会附带最近 3 条失败原因，便于直接定位。
 
 `filename_pattern` 占位符：
 
@@ -193,10 +194,21 @@ OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 | 字段                | 说明                                                    |
 | ----------------- | ----------------------------------------------------- |
 | download\_dir     | OSS 文件下载到本机的目录（绝对路径推荐），需可写且空间足够；默认 `./downloads`      |
-| filename\_pattern | 下载到本地的相对路径模板，默认 `{db}/{filename}`；占位符 `{db}` `{filename}` `{date}` |
+| filename\_pattern | 下载到本地的相对路径模板，默认 `{oss_prefix}/{db}/{filename}`（与 OSS 目录一致）；占位符 `{oss_prefix}` `{db}` `{filename}` `{date}` |
 | keep\_files       | `false`（默认）同步完成后删除本地文件；`true` 保留下载文件便于排查               |
 | log\_file         | 日志文件路径，按天切割、保留 30 天；留空只输出到控制台                         |
 | log\_level        | 日志级别，默认 `INFO`，可设 `DEBUG` / `WARNING` / `ERROR`         |
+
+本地落盘结构与 OSS 一致，方便对照排查：
+
+
+
+```
+download_dir/{oss_prefix}/{db}/{filename}
+例：/data/oss-sync-tmp/pc-xxx.rwlb.rds.aliyuncs.com-polardb-03/shop/shop_2026-12-29-23.sql.gz
+```
+
+上传并校验通过后立即删除该文件（`keep_files: true` 时保留）。
 
 同步流程：**OSS 下载到本地 → 上传 COS → 大小校验（OSS / 本地 / COS）→ 清理本地文件**。
 日志会打印每个库的 **OSS 源路径 `oss://bucket/key`** 与 **COS 目标路径 `cos://bucket/key`**，
@@ -208,7 +220,7 @@ OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 | ----- | --------------------------------------- | ---- |
 | INFO  | 成功项                                      | 否    |
 | INFO  | 跳过项（不在白名单 / COS 已存在），仅记录日志              | 否    |
-| ERROR | 白名单内传输失败（含 OSS/COS 完整路径、阶段与异常信息），汇总后告警  | 是    |
+| ERROR | 白名单内传输失败：失败发生即记录（含 OSS/COS 路径、异常类型与堆栈），汇总后再告警 | 是    |
 
 ### 7. dingtalk —— 告警（可选）
 

@@ -76,10 +76,11 @@ def prepare_download_dir(cfg):
     return path
 
 
-def build_local_path(cfg, download_dir, db, filename, date_str):
-    """本地落盘路径：默认 {db}/{filename}，避免不同库同名文件互相覆盖"""
-    pattern = (cfg.get("local") or {}).get("filename_pattern") or "{db}/{filename}"
-    rel = pattern.format(db=db, filename=filename, date=date_str)
+def build_local_path(cfg, download_dir, oss_prefix, db, filename, date_str):
+    """本地落盘路径：默认与 OSS 目录结构一致 {oss_prefix}/{db}/{filename}"""
+    pattern = (cfg.get("local") or {}).get("filename_pattern") or \
+        "{oss_prefix}/{db}/{filename}"
+    rel = pattern.format(oss_prefix=oss_prefix, db=db, filename=filename, date=date_str)
     path = os.path.abspath(os.path.join(download_dir, rel))
     # 模板写错时避免把文件写到下载目录之外
     if os.path.normcase(os.path.commonpath([download_dir, path])) != os.path.normcase(download_dir):
@@ -254,7 +255,7 @@ def resolve_oss_prefix(cfg, s):
 
 
 def sync_one_project(p, ctx):
-    """同步单个项目，返回 (状态, 描述)；状态为 success / skip / fail"""
+    """同步单个项目，返回 (状态, 描述)；状态为 success / skip / fail / abort"""
     cfg = ctx["cfg"]
     date_str = ctx["date_str"]
     db = (p.get("db_name") or "").strip()
@@ -262,12 +263,22 @@ def sync_one_project(p, ctx):
     tag = f"[{pname}/{db}]"
     raw_ip = p.get("db_server_ip")
     ip = normalize_ip(raw_ip)
+    log = logging.getLogger("oss_sync")
+
+    def fail(msg, exc_info=False):
+        """失败即时落日志（带线程名），再返回给汇总"""
+        log.error(msg, exc_info=exc_info)
+        return "fail", msg
 
     # 1) 白名单过滤：不在配置里的库服务器跳过
     wl = ctx["whitelist"].get(ip)
     if not wl:
         return "skip", f"{tag} db_server_ip={raw_ip} 不在白名单，跳过"
     oss_prefix = wl["oss_prefix"]
+
+    # 熔断后不再访问云存储（白名单外的项目仍按跳过处理，不计入熔断）
+    if ctx["state"].tripped:
+        return "abort", f"{tag} 已熔断（全局连续失败），跳过"
 
     # 2) 每个任务独立客户端，避免多线程共享连接池
     oss_cfg = cfg["aliyun_oss"]
@@ -297,28 +308,28 @@ def sync_one_project(p, ctx):
             if files:
                 source_key = sorted(files)[-1]
     except Exception as e:
-        return "fail", (f"{tag} 列举 OSS 失败 (前缀 {oss_bucket_url}/{oss_prefix}/{db}/): {e}")
+        return fail(f"{tag} 列举 OSS 失败 (前缀 {oss_bucket_url}/{oss_prefix}/{db}/): "
+                    f"{type(e).__name__}: {e}", exc_info=True)
 
     if not source_key:
-        return "fail", (f"{tag} 未找到 {date_str} 的备份文件: "
-                        f"{oss_bucket_url}/{exact_key}")
+        return fail(f"{tag} 未找到 {date_str} 的备份文件: {oss_bucket_url}/{exact_key}")
 
     filename = source_key.rsplit("/", 1)[-1]
     # COS 路径与 OSS 完全一致，只有 bucket 不同
     cos_key = source_key.strip("/")
-    log = logging.getLogger("oss_sync")
     local_cfg = cfg.get("local") or {}
     log.info("%s OSS 源路径: %s/%s", tag, oss_bucket_url, source_key)
     log.info("%s COS 目标路径: %s/%s", tag, cos_bucket_url, cos_key)
 
     # 4) 下载到本地 -> 上传 COS -> 校验 -> 清理
     try:
-        local_path = build_local_path(cfg, ctx["download_dir"], db, filename, date_str)
+        local_path = build_local_path(cfg, ctx["download_dir"], oss_prefix,
+                                      db, filename, date_str)
         local_dir = os.path.dirname(local_path)
         if local_dir:
             os.makedirs(local_dir, exist_ok=True)
     except (OSError, ValueError) as e:
-        return "fail", f"{tag} 准备本地目录失败: {e}"
+        return fail(f"{tag} 准备本地目录失败: {type(e).__name__}: {e}", exc_info=True)
 
     try:
         if not ctx["force"] and cos_client.object_exists(Bucket=cos_bucket, Key=cos_key):
@@ -330,8 +341,8 @@ def sync_one_project(p, ctx):
         local_size = os.path.getsize(local_path)
         log.info("%s 已下载到本地: %s (%d bytes)", tag, local_path, local_size)
         if local_size != oss_size:
-            return "fail", (f"{tag} 下载大小校验失败: OSS={oss_size} 本地={local_size} "
-                            f"({oss_bucket_url}/{source_key} -> {local_path})")
+            return fail(f"{tag} 下载大小校验失败: OSS={oss_size} 本地={local_size} "
+                        f"({oss_bucket_url}/{source_key} -> {local_path})")
 
         with open(local_path, "rb") as f:
             cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
@@ -339,13 +350,13 @@ def sync_one_project(p, ctx):
 
         cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
         if int(cos_head["Content-Length"]) != local_size:
-            return "fail", (f"{tag} COS 上传后大小校验失败: 本地={local_size} "
-                            f"COS={cos_head['Content-Length']} ({cos_bucket_url}/{cos_key})")
+            return fail(f"{tag} COS 上传后大小校验失败: 本地={local_size} "
+                        f"COS={cos_head['Content-Length']} ({cos_bucket_url}/{cos_key})")
         log.info("%s 已上传到 COS 并校验通过 (%d bytes)", tag, local_size)
         return "success", f"{tag} 成功: {filename} ({local_size} bytes)"
     except Exception as e:
-        return "fail", (f"{tag} 同步失败 ({oss_bucket_url}/{source_key} -> "
-                        f"{cos_bucket_url}/{cos_key}): {e}")
+        return fail(f"{tag} 同步失败 ({oss_bucket_url}/{source_key} -> "
+                    f"{cos_bucket_url}/{cos_key}): {type(e).__name__}: {e}", exc_info=True)
     finally:
         # 5) 清理本地文件（keep_files=true 时保留，便于排查）
         if not local_cfg.get("keep_files", False):
@@ -359,14 +370,9 @@ def sync_one_project(p, ctx):
 
 
 def run_one_project(p, ctx):
-    """任务入口：熔断后直接返回 abort，剩余项目不再访问 OSS/COS"""
-    state = ctx["state"]
-    if state.tripped:
-        db = (p.get("db_name") or "").strip()
-        pname = p.get("project_name") or p.get("project_code") or ""
-        return "abort", f"[{pname}/{db}] 已熔断（全局连续失败），跳过"
+    """任务入口：记录执行结果，用于统计连续失败并触发熔断"""
     status, msg = sync_one_project(p, ctx)
-    state.record(status)
+    ctx["state"].record(status)
     return status, msg
 
 
@@ -435,18 +441,16 @@ def main():
         for s in skipped:
             log.info(s)
     if failures:
-        log.error("--- 失败 %d（白名单内传输失败，将钉钉告警） ---", len(failures))
-        for f_ in failures:
-            log.error(f_)
+        log.error("--- 失败 %d（原因见上方 ERROR 行，将钉钉告警） ---", len(failures))
     if aborted:
         log.warning("--- 熔断跳过 %d（未访问 OSS/COS） ---", len(aborted))
-        for a in aborted:
-            log.warning(a)
 
     dt = cfg["dingtalk"]
     if state.tripped:
-        log.error("全局故障熔断：连续失败 %d 次，剩余 %d 个项目未执行",
-                  state.tripped_at, len(aborted))
+        msg = (f"全局故障熔断：连续失败 {state.tripped_at} 次，"
+               f"剩余 {len(aborted)} 个白名单项目未执行\n最近失败：\n"
+               + "\n".join(failures[-3:]))
+        log.error(msg)
         send_dingtalk(dt.get("webhook", ""), dt.get("secret", ""),
                       "OSS→COS 备份同步已熔断（全局故障）",
                       f"连续失败 {state.tripped_at} 次触发熔断，成功 {len(results)}，"
