@@ -7,7 +7,7 @@
   1. 取项目列表：优先本地缓存（release_db.cache_days 内有效），必要时查发布库
      （deploy_type=0 生产、invalid_status=0 正常、db_name 非空）；
   2. 用 db_server_ip 匹配配置文件里的线上白名单，命中才参与同步；
-  3. 按 oss_prefix / db_name 组装 OSS 备份文件路径；
+  3. 按 prefix_pattern 生成 OSS 前缀（如 {db_server_ip}-{db_server_code}），再拼 db_name 与文件名；
   4. 下载到本地可配置目录（local.download_dir），再上传腾讯云 COS 并做大小校验；
   5. 同步完成后清理本地文件，过程写入日志（可选文件日志）；失败汇总后钉钉告警。
 """
@@ -202,6 +202,22 @@ def build_oss_key(cfg, oss_prefix, db, filename):
     return pattern.format(oss_prefix=oss_prefix, db=db, filename=filename).strip("/")
 
 
+def resolve_oss_prefix(cfg, s):
+    """OSS 前缀：db_servers[].oss_prefix 配了就优先用，否则按 aliyun_oss.prefix_pattern 生成
+    默认规则：{db_server_ip}-{db_server_code}，如 pc-xxx.rwlb.rds.aliyuncs.com-polardb-03
+    """
+    explicit = (s.get("oss_prefix") or "").strip("/")
+    if explicit:
+        return explicit
+    ip = normalize_ip(s.get("db_server_ip"))
+    code = str(s.get("db_server_code") or "").strip()
+    if not code:
+        return ip
+    pattern = (cfg.get("aliyun_oss") or {}).get("prefix_pattern") or \
+        "{db_server_ip}-{db_server_code}"
+    return pattern.format(db_server_ip=ip, db_server_code=code).strip("/")
+
+
 def sync_one_project(p, ctx):
     """同步单个项目，返回 (状态, 描述)；状态为 success / skip / fail"""
     cfg = ctx["cfg"]
@@ -326,7 +342,7 @@ def main():
     for s in cfg["db_servers"]:
         whitelist[normalize_ip(s["db_server_ip"])] = {
             "code": s.get("db_server_code", ""),
-            "oss_prefix": s["oss_prefix"].strip("/"),
+            "oss_prefix": resolve_oss_prefix(cfg, s),
         }
 
     # 1) 取项目列表：优先本地缓存，必要时才查发布库

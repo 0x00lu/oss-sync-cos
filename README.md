@@ -97,6 +97,7 @@ cp backup_sync.yaml.example backup_sync.yaml
 | access\_key\_id / access\_key\_secret | 阿里云密钥，子账号仅授 GetObject / ListBucket               |
 | endpoint                              | OSS 地域 endpoint，如 `oss-cn-hangzhou.aliyuncs.com` |
 | bucket                                | 源 bucket 名                                       |
+| prefix\_pattern                       | OSS 前缀生成规则，默认 `{db_server_ip}-{db_server_code}` |
 
 ### 3. tencent\_cos —— 目标端 COS（只写）
 
@@ -119,17 +120,27 @@ COS: cos://target-bucket/{oss_prefix}/{db}/{filename}
 
 因为路径保持一致，COS 的 bucket 需要能容纳 OSS 里 `oss_prefix` 那一层目录（无需预先建目录，对象存储按 key 自动成层）。
 
-### 4. db\_servers —— 线上库服务器白名单 + OSS 前缀映射
+### 4. db\_servers —— 线上库服务器白名单
 
 只有发布表 `db_server_ip` 命中下列任一项的项目才参与同步：
 
 
 
-| 字段               | 说明                      |
-| ---------------- | ----------------------- |
-| db\_server\_ip   | 线上库服务器 IP（脚本自动去端口、去空格）  |
-| db\_server\_code | 库服务器编号，仅用于核对记录          |
-| oss\_prefix      | 对应 OSS 路径前缀，用于拼接源文件 key |
+| 字段               | 说明                                            |
+| ---------------- | --------------------------------------------- |
+| db\_server\_ip   | 线上库服务器地址，即 PolarDB 实例域名（脚本自动去端口、去空格）         |
+| db\_server\_code | 库服务器编号，参与 OSS 前缀拼接                            |
+| oss\_prefix      | 可选；个别服务器前缀不按 `prefix_pattern` 规则时才需要显式指定      |
+
+OSS 前缀默认由 `aliyun_oss.prefix_pattern` 生成，例如：
+
+
+
+```
+{db_server_ip}-{db_server_code}
+→ pc-xxx.rwlb.rds.aliyuncs.com-polardb-03
+```
+
 
 OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 
@@ -299,15 +310,15 @@ WHERE deploy_type = 0          -- 0：生产项目
 
 * 一天多份备份时把 `hour` 留空，让脚本按前缀取当天最新一份；
 
-* 确认该库服务器 IP 已正确加入 `db_servers` 白名单。
+* 确认该库服务器的 `db_server_ip`（PolarDB 实例域名）已正确加入 `db_servers` 白名单。
 
-**Q：OSS 前缀和数据库 IP 对不上怎么办？**
+**Q：OSS 前缀和数据库域名对不上怎么办？**
 
 
 
-* 前缀统一维护在 `db_servers.oss_prefix` 中，不要由 IP 猜测拼接；
+* 前缀默认按 `aliyun_oss.prefix_pattern`（`{db_server_ip}-{db_server_code}`）生成，规则不符时先改这一行即可，不用逐条维护；
 
-* 若 `db_server_code` 可直接推导出前缀，可在脚本中改为规则生成，无需逐条填写。
+* 个别服务器前缀完全不规则时，再在该条 `db_servers` 项里单独写 `oss_prefix` 覆盖。
 
 **Q：备份文件是 GB 级，本地下载目录会不会被占满？**
 

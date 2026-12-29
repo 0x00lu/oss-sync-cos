@@ -19,6 +19,9 @@ aliyun_oss:
   access_key_secret: "xxxx"
   endpoint: "oss-cn-hangzhou.aliyuncs.com"
   bucket: "your-oss-bucket"
+  # OSS 前缀生成规则：db_server_ip 即 PolarDB 实例域名
+  # 例：pc-xxx.rwlb.rds.aliyuncs.com-polardb-03
+  prefix_pattern: "{db_server_ip}-{db_server_code}"
 
 # ---------- 腾讯云 COS（目标，只写） ----------
 tencent_cos:
@@ -27,15 +30,14 @@ tencent_cos:
   region: "ap-guangzhou"
   bucket: "your-cos-bucket-1250000000"  # COS 落点路径与 OSS 完全一致（仅 bucket 不同），无需另配前缀
 
-# ---------- 线上数据库服务器白名单 + OSS 前缀映射 ----------
-# 只有发布表 db_server_ip 命中下面任一项，才参与同步；oss_prefix 用于拼 OSS 路径
+# ---------- 线上数据库服务器白名单 ----------
+# 只有发布表 db_server_ip 命中下面任一项，才参与同步
+# OSS 前缀由 aliyun_oss.prefix_pattern 自动生成；个别不规则的服务器再单独加 oss_prefix 覆盖
 db_servers:
-  - db_server_ip: "10.0.0.11"
+  - db_server_ip: "pc-testsdfsdfsdfsfdsfdsfd.rwlb.rds.aliyuncs.com"
     db_server_code: "polardb-03"
-    oss_prefix: "pc-testsdfsdfsdfsfdsfdsfd.rwlb.rds.aliyuncs.com-code-polardb-03"
-  - db_server_ip: "10.0.0.12"
+  - db_server_ip: "pc-yyyy.rwlb.rds.aliyuncs.com"
     db_server_code: "polardb-04"
-    oss_prefix: "pc-yyyy.rwlb.rds.aliyuncs.com-code-polardb-04"
   # …线上在用的库服务器继续往下加
 
 # ---------- 备份文件时间、命名与并发 ----------
