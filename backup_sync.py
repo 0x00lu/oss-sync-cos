@@ -9,7 +9,8 @@
   2. 用 db_server_ip 匹配配置文件里的线上白名单，命中才参与同步；
   3. 按 prefix_pattern 生成 OSS 前缀（如 {db_server_ip}-{db_server_code}），再拼 db_name 与文件名；
   4. 下载到本地可配置目录（local.download_dir），再上传腾讯云 COS 并做大小校验；
-  5. 同步完成后清理本地文件，过程写入日志（可选文件日志）；失败汇总后钉钉告警。
+  5. 同步完成后清理本地文件，过程写入日志（可选文件日志）；失败汇总后钉钉告警；
+  6. 连续失败达到 backup.max_consecutive_failures 即熔断，停止后续同步并告警退出。
 """
 import os
 import sys
@@ -21,6 +22,7 @@ import json
 import time
 import logging
 import logging.handlers
+import threading
 import urllib.parse
 import urllib.request
 import argparse
@@ -184,6 +186,39 @@ def resolve_workers(cfg, args):
         return 1
 
 
+def resolve_max_failures(cfg):
+    """连续失败熔断阈值：backup.max_consecutive_failures，默认 5；0 表示关闭熔断"""
+    n = (cfg.get("backup") or {}).get("max_consecutive_failures", 5)
+    try:
+        return max(0, int(n))
+    except (TypeError, ValueError):
+        return 5
+
+
+class RunState:
+    """全局熔断状态：连续失败达到阈值即熔断，后续项目直接跳过，不再访问云存储"""
+
+    def __init__(self, max_failures):
+        self.max_failures = max_failures
+        self.lock = threading.Lock()
+        self.consecutive = 0
+        self.tripped = False
+        self.tripped_at = 0
+
+    def record(self, status):
+        if status == "fail":
+            with self.lock:
+                if self.tripped:
+                    return
+                self.consecutive += 1
+                if self.max_failures > 0 and self.consecutive >= self.max_failures:
+                    self.tripped = True
+                    self.tripped_at = self.consecutive
+        elif status == "success":
+            with self.lock:
+                self.consecutive = 0
+
+
 def build_filename(cfg, db, date_str):
     """按 backup.filename_pattern 生成 OSS 上的备份文件名
     支持占位符：{db} 库名、{date} 日期、{hour} 已含前导横线（如 -23，未配置时为空）、{suffix} 后缀
@@ -244,6 +279,8 @@ def sync_one_project(p, ctx):
                                        SecretId=cos_cfg["secret_id"],
                                        SecretKey=cos_cfg["secret_key"]))
     cos_bucket = cos_cfg["bucket"]
+    oss_bucket_url = f"oss://{oss_bucket.bucket_name}"
+    cos_bucket_url = f"cos://{cos_bucket}"
 
     # 3) 组装 OSS key：精确名优先，找不到再按当天前缀兜底取最新
     filename = build_filename(cfg, db, date_str)
@@ -260,18 +297,19 @@ def sync_one_project(p, ctx):
             if files:
                 source_key = sorted(files)[-1]
     except Exception as e:
-        return "fail", f"{tag} 列举 OSS 失败: {e}"
+        return "fail", (f"{tag} 列举 OSS 失败 (前缀 {oss_bucket_url}/{oss_prefix}/{db}/): {e}")
 
     if not source_key:
-        return "fail", f"{tag} 未找到 {date_str} 的备份文件 (ip={ip})"
+        return "fail", (f"{tag} 未找到 {date_str} 的备份文件: "
+                        f"{oss_bucket_url}/{exact_key}")
 
     filename = source_key.rsplit("/", 1)[-1]
     # COS 路径与 OSS 完全一致，只有 bucket 不同
     cos_key = source_key.strip("/")
     log = logging.getLogger("oss_sync")
     local_cfg = cfg.get("local") or {}
-    log.info("%s OSS 源路径: oss://%s/%s", tag, oss_bucket.bucket_name, source_key)
-    log.info("%s COS 目标路径: cos://%s/%s", tag, cos_bucket, cos_key)
+    log.info("%s OSS 源路径: %s/%s", tag, oss_bucket_url, source_key)
+    log.info("%s COS 目标路径: %s/%s", tag, cos_bucket_url, cos_key)
 
     # 4) 下载到本地 -> 上传 COS -> 校验 -> 清理
     try:
@@ -292,7 +330,8 @@ def sync_one_project(p, ctx):
         local_size = os.path.getsize(local_path)
         log.info("%s 已下载到本地: %s (%d bytes)", tag, local_path, local_size)
         if local_size != oss_size:
-            return "fail", f"{tag} 下载大小不一致: OSS={oss_size} 本地={local_size}"
+            return "fail", (f"{tag} 下载大小校验失败: OSS={oss_size} 本地={local_size} "
+                            f"({oss_bucket_url}/{source_key} -> {local_path})")
 
         with open(local_path, "rb") as f:
             cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
@@ -300,12 +339,13 @@ def sync_one_project(p, ctx):
 
         cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
         if int(cos_head["Content-Length"]) != local_size:
-            return "fail", (f"{tag} 大小不一致: 本地={local_size} "
-                            f"COS={cos_head['Content-Length']}")
+            return "fail", (f"{tag} COS 上传后大小校验失败: 本地={local_size} "
+                            f"COS={cos_head['Content-Length']} ({cos_bucket_url}/{cos_key})")
         log.info("%s 已上传到 COS 并校验通过 (%d bytes)", tag, local_size)
         return "success", f"{tag} 成功: {filename} ({local_size} bytes)"
     except Exception as e:
-        return "fail", f"{tag} 同步失败: {e}"
+        return "fail", (f"{tag} 同步失败 ({oss_bucket_url}/{source_key} -> "
+                        f"{cos_bucket_url}/{cos_key}): {e}")
     finally:
         # 5) 清理本地文件（keep_files=true 时保留，便于排查）
         if not local_cfg.get("keep_files", False):
@@ -316,6 +356,18 @@ def sync_one_project(p, ctx):
                 pass
             except OSError as e:
                 log.warning("%s 清理本地文件失败: %s (%s)", tag, local_path, e)
+
+
+def run_one_project(p, ctx):
+    """任务入口：熔断后直接返回 abort，剩余项目不再访问 OSS/COS"""
+    state = ctx["state"]
+    if state.tripped:
+        db = (p.get("db_name") or "").strip()
+        pname = p.get("project_name") or p.get("project_code") or ""
+        return "abort", f"[{pname}/{db}] 已熔断（全局连续失败），跳过"
+    status, msg = sync_one_project(p, ctx)
+    state.record(status)
+    return status, msg
 
 
 # ---------- 主流程 ----------
@@ -336,6 +388,7 @@ def main():
     date_str = run_dt.strftime("%Y-%m-%d")
     workers = resolve_workers(cfg, args)
     download_dir = prepare_download_dir(cfg)
+    state = RunState(resolve_max_failures(cfg))
 
     # 白名单：归一化 ip -> {code, oss_prefix}
     whitelist = {}
@@ -348,45 +401,66 @@ def main():
     # 1) 取项目列表：优先本地缓存，必要时才查发布库
     projects = load_projects(cfg, args, log)
 
-    log.info("待同步候选项目 %d 个，下载目录 %s，并发 %d",
-             len(projects), download_dir, workers)
+    log.info("待同步候选项目 %d 个，下载目录 %s，并发 %d，熔断阈值 %s",
+             len(projects), download_dir, workers,
+             state.max_failures if state.max_failures > 0 else "已关闭")
 
     # 2) 并发同步：每个项目一个任务，结果按项目顺序返回
     ctx = {"cfg": cfg, "date_str": date_str, "whitelist": whitelist,
-           "force": args.force, "download_dir": download_dir}
-    results, skipped, failures = [], [], []
+           "force": args.force, "download_dir": download_dir, "state": state}
+    results, skipped, failures, aborted = [], [], [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = list(pool.map(sync_one_project, projects, repeat(ctx)))
+        outcomes = list(pool.map(run_one_project, projects, repeat(ctx)))
 
     for status, msg in outcomes:
         if status == "success":
             results.append(msg)
         elif status == "skip":
             skipped.append(msg)
+        elif status == "abort":
+            aborted.append(msg)
         else:
             failures.append(msg)
 
-    # 3) 汇总
+    # 3) 汇总：跳过项只记日志；白名单内的传输失败才钉钉告警
     log.info("=" * 60)
-    for r in results:
-        log.info(r)
+    log.info("同步结果：成功 %d，跳过 %d，失败 %d，熔断跳过 %d",
+             len(results), len(skipped), len(failures), len(aborted))
+    if results:
+        log.info("--- 成功 %d ---", len(results))
+        for r in results:
+            log.info(r)
     if skipped:
-        log.info("-" * 60)
+        log.info("--- 跳过 %d（不在白名单 / COS 已存在，仅记录日志） ---", len(skipped))
         for s in skipped:
             log.info(s)
     if failures:
-        log.error("-" * 60)
+        log.error("--- 失败 %d（白名单内传输失败，将钉钉告警） ---", len(failures))
         for f_ in failures:
             log.error(f_)
-        log.error("同步结束：成功 %d，跳过 %d，失败 %d",
-                  len(results), len(skipped), len(failures))
-        dt = cfg["dingtalk"]
+    if aborted:
+        log.warning("--- 熔断跳过 %d（未访问 OSS/COS） ---", len(aborted))
+        for a in aborted:
+            log.warning(a)
+
+    dt = cfg["dingtalk"]
+    if state.tripped:
+        log.error("全局故障熔断：连续失败 %d 次，剩余 %d 个项目未执行",
+                  state.tripped_at, len(aborted))
+        send_dingtalk(dt.get("webhook", ""), dt.get("secret", ""),
+                      "OSS→COS 备份同步已熔断（全局故障）",
+                      f"连续失败 {state.tripped_at} 次触发熔断，成功 {len(results)}，"
+                      f"跳过 {len(skipped)}，失败 {len(failures)}，未执行 {len(aborted)}\n"
+                      + "\n".join(failures[:10]))
+        sys.exit(2)
+
+    if failures:
         send_dingtalk(dt.get("webhook", ""), dt.get("secret", ""),
                       "OSS→COS 备份同步有失败",
                       f"成功 {len(results)}，跳过 {len(skipped)}，失败 {len(failures)}\n" + "\n".join(failures))
         sys.exit(1)
 
-    send_dingtalk(cfg["dingtalk"].get("webhook", ""), cfg["dingtalk"].get("secret", ""),
+    send_dingtalk(dt.get("webhook", ""), dt.get("secret", ""),
                   "OSS→COS 备份同步完成",
                   f"成功 {len(results)}，跳过 {len(skipped)}，失败 0")
     log.info("全部完成：成功 %d，跳过 %d", len(results), len(skipped))

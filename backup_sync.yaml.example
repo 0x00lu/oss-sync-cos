@@ -52,6 +52,7 @@ backup:
   # OSS 源文件 key 模板，可改；占位符：{oss_prefix} {db} {filename}
   oss_key_pattern: "{oss_prefix}/{db}/{filename}"
   concurrency: 4          # 并发同步的任务数（命令行 -j/--concurrency 可覆盖）
+  max_consecutive_failures: 5  # 连续失败达到该次数即熔断：停止后续同步、钉钉告警、退出码 2；0=关闭熔断
 
 # ---------- 本地下载目录、清理与日志 ----------
 local:
