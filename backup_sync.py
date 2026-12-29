@@ -22,6 +22,8 @@ import json
 import time
 import logging
 import logging.handlers
+import ctypes
+import gc
 import glob
 import threading
 import urllib.parse
@@ -276,6 +278,54 @@ def cos_object_exists(cos_client, cos_bucket, cos_key, tag, log):
         raise
 
 
+_thread_clients = threading.local()
+
+
+def estimate_buffer_mb(cfg):
+    """估算单任务分片缓冲峰值（MB）：取下载/上传两阶段中较大者"""
+    oc = cfg.get("aliyun_oss") or {}
+    tc = cfg.get("tencent_cos") or {}
+    dl = int(oc.get("download_part_size_mb") or 16) * max(1, int(oc.get("download_threads") or 1))
+    ul = int(tc.get("part_size_mb") or 16) * max(1, int(tc.get("upload_threads") or 1))
+    return max(dl, ul)
+
+
+def get_clients(cfg):
+    """线程内复用 OSS/COS 客户端，避免每个任务重复创建连接池与 SSL 上下文导致内存累积"""
+    cached = getattr(_thread_clients, "value", None)
+    if cached is not None and cached[0] is cfg:
+        return cached[1], cached[2]
+    oss_cfg = cfg["aliyun_oss"]
+    oss_bucket = oss2.Bucket(
+        oss2.Auth(oss_cfg["access_key_id"], oss_cfg["access_key_secret"]),
+        oss_cfg["endpoint"], oss_cfg["bucket"])
+    cos_cfg = cfg["tencent_cos"]
+    cos_client = CosS3Client(CosConfig(Region=cos_cfg["region"],
+                                       SecretId=cos_cfg["secret_id"],
+                                       SecretKey=cos_cfg["secret_key"]))
+    _thread_clients.value = (cfg, oss_bucket, cos_client)
+    return oss_bucket, cos_client
+
+
+_libc = None
+
+
+def release_memory():
+    """回收任务产生的临时缓冲，并把空闲内存归还操作系统（缓解 glibc 内存高水位）"""
+    global _libc
+    gc.collect()
+    if _libc is None:
+        try:
+            _libc = ctypes.CDLL("libc.so.6")
+        except Exception:
+            _libc = False
+    if _libc:
+        try:
+            _libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
 def download_from_oss(cfg, oss_bucket, source_key, local_path, oss_size, tag, log):
     """下载 OSS 文件；大文件按配置走多线程分片下载"""
     oc = cfg.get("aliyun_oss") or {}
@@ -343,16 +393,9 @@ def sync_one_project(p, ctx):
     if ctx["state"].tripped:
         return "abort", f"{tag} 已熔断（全局连续失败），跳过"
 
-    # 2) 每个任务独立客户端，避免多线程共享连接池
-    oss_cfg = cfg["aliyun_oss"]
-    oss_bucket = oss2.Bucket(
-        oss2.Auth(oss_cfg["access_key_id"], oss_cfg["access_key_secret"]),
-        oss_cfg["endpoint"], oss_cfg["bucket"])
-    cos_cfg = cfg["tencent_cos"]
-    cos_client = CosS3Client(CosConfig(Region=cos_cfg["region"],
-                                       SecretId=cos_cfg["secret_id"],
-                                       SecretKey=cos_cfg["secret_key"]))
-    cos_bucket = cos_cfg["bucket"]
+    # 2) 复用线程内客户端，避免每个任务重复建连
+    oss_bucket, cos_client = get_clients(cfg)
+    cos_bucket = cfg["tencent_cos"]["bucket"]
     oss_bucket_url = f"oss://{oss_bucket.bucket_name}"
     cos_bucket_url = f"cos://{cos_bucket}"
 
@@ -451,6 +494,8 @@ def run_one_project(p, ctx):
     """任务入口：记录执行结果，用于统计连续失败并触发熔断"""
     status, msg = sync_one_project(p, ctx)
     ctx["state"].record(status)
+    # 每个任务结束回收分片缓冲并归还空闲内存，避免长时间运行后内存高水位不下降
+    release_memory()
     return status, msg
 
 
@@ -488,23 +533,25 @@ def main():
     log.info("待同步候选项目 %d 个，下载目录 %s，并发 %d，熔断阈值 %s",
              len(projects), download_dir, workers,
              state.max_failures if state.max_failures > 0 else "已关闭")
+    per_task = estimate_buffer_mb(cfg)
+    log.info("分片缓冲估算：单任务约 %dMB，并发 %d 时约 %dMB（不含 Python 基础开销与页缓存）",
+             per_task, workers, per_task * workers)
 
     # 2) 并发同步：每个项目一个任务，结果按项目顺序返回
     ctx = {"cfg": cfg, "date_str": date_str, "whitelist": whitelist,
            "force": args.force, "download_dir": download_dir, "state": state}
     results, skipped, failures, aborted = [], [], [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = list(pool.map(run_one_project, projects, repeat(ctx)))
-
-    for status, msg in outcomes:
-        if status == "success":
-            results.append(msg)
-        elif status == "skip":
-            skipped.append(msg)
-        elif status == "abort":
-            aborted.append(msg)
-        else:
-            failures.append(msg)
+        # 边执行边归类，避免把全部结果再整体缓存一份
+        for status, msg in pool.map(run_one_project, projects, repeat(ctx)):
+            if status == "success":
+                results.append(msg)
+            elif status == "skip":
+                skipped.append(msg)
+            elif status == "abort":
+                aborted.append(msg)
+            else:
+                failures.append(msg)
 
     # 3) 汇总：跳过项只记日志；白名单内的传输失败才钉钉告警
     log.info("=" * 60)

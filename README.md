@@ -182,6 +182,12 @@ OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 （片大小分别由 `download_part_size_mb` / `part_size_mb` 控制）。几十 GB 的文件建议
 `part_size_mb: 16~32`、上传线程 `4~8`，同时把 `concurrency` 降到 `2~4`，避免磁盘与内存叠加占用。
 
+**内存控制**：峰值内存 ≈ `并发 × 分片大小 × 分片线程`（下载、上传两阶段不叠加，取较大者）。
+例：`concurrency=8`、`part_size_mb=16`、`upload_threads=4` → 8 × 16 × 4 ≈ 512MB，再叠加 Python 基础开销与页缓存。
+内存吃紧时按此公式逐项下调，优先降 `concurrency`，其次降 `part_size_mb`（16 → 8），最后降线程数。
+程序每个任务结束会执行 `gc` 与 `malloc_trim`，把空闲内存归还系统；启动日志会打印
+「分片缓冲估算」一行，可直接对照机器可用内存。
+
 `filename_pattern` 占位符：
 
 
