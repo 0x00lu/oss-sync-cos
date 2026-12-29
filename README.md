@@ -347,6 +347,15 @@ WHERE deploy_type = 0          -- 0：生产项目
 
 * 个别服务器前缀完全不规则时，再在该条 `db_servers` 项里单独写 `oss_prefix` 覆盖。
 
+**Q：报 `CosServiceError` 但没有状态码 / 错误码？**
+
+
+
+* 日志已输出 `status=` 与 `code=`，例如 `CosServiceError(status=403, code=AccessDenied)`，按状态码定位；
+* 若 `status=403` 出现在 HEAD 上（判断 COS 是否已存在、上传后校验大小），说明子账号缺少
+  `cos:HeadObject` / `GetObject` 权限；脚本会降级为“无法判断则继续上传覆盖”，但会失去“已存在跳过”和大小校验能力；
+* 建议给子账号补齐读取权限后重跑，恢复完整的跳过与校验逻辑。
+
 **Q：备份文件是 GB 级，本地下载目录会不会被占满？**
 
 

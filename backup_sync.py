@@ -33,6 +33,7 @@ from itertools import repeat
 import pymysql
 import oss2
 from qcloud_cos import CosConfig, CosS3Client
+from qcloud_cos.cos_exception import CosServiceError
 
 
 # ---------- 工具 ----------
@@ -254,6 +255,26 @@ def resolve_oss_prefix(cfg, s):
     return pattern.format(db_server_ip=ip, db_server_code=code).strip("/")
 
 
+def cos_error_text(e):
+    """COS 异常转可读文案：CosServiceError 的字符串只有响应头，需补状态码与错误码"""
+    if isinstance(e, CosServiceError):
+        return (f"CosServiceError(status={e.get_status_code()}, "
+                f"code={e.get_error_code()}): {e.get_error_msg()}")
+    return f"{type(e).__name__}: {e}"
+
+
+def cos_object_exists(cos_client, cos_bucket, cos_key, tag, log):
+    """判断 COS 对象是否存在；HEAD 被拒绝（401/403）时返回 None，表示无法判断"""
+    try:
+        return cos_client.object_exists(Bucket=cos_bucket, Key=cos_key)
+    except CosServiceError as e:
+        if e.get_status_code() in (401, 403):
+            log.warning("%s 无法判断 COS 对象是否存在（HEAD 被拒绝，%s），继续上传覆盖",
+                        tag, cos_error_text(e))
+            return None
+        raise
+
+
 def sync_one_project(p, ctx):
     """同步单个项目，返回 (状态, 描述)；状态为 success / skip / fail / abort"""
     cfg = ctx["cfg"]
@@ -332,7 +353,9 @@ def sync_one_project(p, ctx):
         return fail(f"{tag} 准备本地目录失败: {type(e).__name__}: {e}", exc_info=True)
 
     try:
-        if not ctx["force"] and cos_client.object_exists(Bucket=cos_bucket, Key=cos_key):
+        exists = False if ctx["force"] else cos_object_exists(
+            cos_client, cos_bucket, cos_key, tag, log)
+        if exists:
             return "skip", f"{tag} COS 已存在，跳过: {cos_key}"
 
         meta = oss_bucket.head_object(source_key)
@@ -349,15 +372,28 @@ def sync_one_project(p, ctx):
             cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
                                   Body=f, ContentLength=str(local_size))
 
-        cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
-        if int(cos_head["Content-Length"]) != local_size:
+        cos_size = None
+        try:
+            cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
+            cos_size = int(cos_head["Content-Length"])
+        except CosServiceError as e:
+            if e.get_status_code() not in (401, 403):
+                raise
+            log.warning("%s 无法校验 COS 文件大小（HEAD 被拒绝，%s），按上传成功处理",
+                        tag, cos_error_text(e))
+
+        if cos_size is not None and cos_size != local_size:
             return fail(f"{tag} COS 上传后大小校验失败: 本地={local_size} "
-                        f"COS={cos_head['Content-Length']} ({cos_bucket_url}/{cos_key})")
-        log.info("%s 已上传到 COS 并校验通过 (%d bytes)", tag, local_size)
+                        f"COS={cos_size} ({cos_bucket_url}/{cos_key})")
+        if cos_size is None:
+            log.info("%s 已上传到 COS（HEAD 无权限，未做大小校验）(%d bytes)",
+                     tag, local_size)
+        else:
+            log.info("%s 已上传到 COS 并校验通过 (%d bytes)", tag, local_size)
         return "success", f"{tag} 成功: {filename} ({local_size} bytes)"
     except Exception as e:
         return fail(f"{tag} 同步失败 ({oss_bucket_url}/{source_key} -> "
-                    f"{cos_bucket_url}/{cos_key}): {type(e).__name__}: {e}", exc_info=True)
+                    f"{cos_bucket_url}/{cos_key}): {cos_error_text(e)}", exc_info=True)
     finally:
         # 5) 清理本地文件（keep_files=true 时保留，便于排查）
         if not local_cfg.get("keep_files", False):
