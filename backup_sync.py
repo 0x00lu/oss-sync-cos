@@ -345,8 +345,9 @@ def sync_one_project(p, ctx):
                         f"({oss_bucket_url}/{source_key} -> {local_path})")
 
         with open(local_path, "rb") as f:
+            # ContentLength 必须是字符串：新版 requests 不接受 int 类型的 header
             cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
-                                  Body=f, ContentLength=local_size)
+                                  Body=f, ContentLength=str(local_size))
 
         cos_head = cos_client.head_object(Bucket=cos_bucket, Key=cos_key)
         if int(cos_head["Content-Length"]) != local_size:
