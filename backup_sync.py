@@ -22,6 +22,7 @@ import json
 import time
 import logging
 import logging.handlers
+import glob
 import threading
 import urllib.parse
 import urllib.request
@@ -275,6 +276,47 @@ def cos_object_exists(cos_client, cos_bucket, cos_key, tag, log):
         raise
 
 
+def download_from_oss(cfg, oss_bucket, source_key, local_path, oss_size, tag, log):
+    """下载 OSS 文件；大文件按配置走多线程分片下载"""
+    oc = cfg.get("aliyun_oss") or {}
+    threads = int(oc.get("download_threads") or 1)
+    threshold = int(oc.get("multiget_threshold_mb") or 64) * 1024 * 1024
+    part_size = int(oc.get("download_part_size_mb") or 16) * 1024 * 1024
+    if threads > 1 and oss_size > threshold:
+        log.info("%s 分片下载：%d 线程，分片 %dMB", tag, threads, part_size // 1024 // 1024)
+        oss2.resumable_download(oss_bucket, source_key, local_path,
+                                multiget_threshold=threshold,
+                                part_size=part_size, num_threads=threads)
+    else:
+        oss_bucket.get_object_to_file(source_key, local_path)
+
+
+def cleanup_download_artifacts(local_path):
+    """清理分片下载可能残留的 .py-oss-* 临时文件（仅限该文件所在目录）"""
+    for p in glob.glob(os.path.join(os.path.dirname(local_path), "*py-oss*")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def upload_to_cos(cfg, cos_client, cos_bucket, cos_key, local_path, local_size, tag, log):
+    """上传到 COS；大文件按配置走分片并发上传"""
+    tc = cfg.get("tencent_cos") or {}
+    threads = int(tc.get("upload_threads") or 1)
+    part_mb = int(tc.get("part_size_mb") or 16)
+    if threads > 1 and local_size > part_mb * 1024 * 1024:
+        log.info("%s 分片上传：%d 线程，分片 %dMB", tag, threads, part_mb)
+        cos_client.upload_file(Bucket=cos_bucket, Key=cos_key,
+                               LocalFilePath=local_path,
+                               PartSize=part_mb, MAXThread=threads)
+    else:
+        with open(local_path, "rb") as f:
+            # ContentLength 必须是字符串：新版 requests 不接受 int 类型的 header
+            cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
+                                  Body=f, ContentLength=str(local_size))
+
+
 def sync_one_project(p, ctx):
     """同步单个项目，返回 (状态, 描述)；状态为 success / skip / fail / abort"""
     cfg = ctx["cfg"]
@@ -360,17 +402,15 @@ def sync_one_project(p, ctx):
 
         meta = oss_bucket.head_object(source_key)
         oss_size = int(meta.content_length)
-        oss_bucket.get_object_to_file(source_key, local_path)
+        download_from_oss(cfg, oss_bucket, source_key, local_path, oss_size, tag, log)
         local_size = os.path.getsize(local_path)
         log.info("%s 已下载到本地: %s (%d bytes)", tag, local_path, local_size)
         if local_size != oss_size:
             return fail(f"{tag} 下载大小校验失败: OSS={oss_size} 本地={local_size} "
                         f"({oss_bucket_url}/{source_key} -> {local_path})")
 
-        with open(local_path, "rb") as f:
-            # ContentLength 必须是字符串：新版 requests 不接受 int 类型的 header
-            cos_client.put_object(Bucket=cos_bucket, Key=cos_key,
-                                  Body=f, ContentLength=str(local_size))
+        upload_to_cos(cfg, cos_client, cos_bucket, cos_key, local_path,
+                      local_size, tag, log)
 
         cos_size = None
         try:
@@ -404,6 +444,7 @@ def sync_one_project(p, ctx):
                 pass
             except OSError as e:
                 log.warning("%s 清理本地文件失败: %s (%s)", tag, local_path, e)
+            cleanup_download_artifacts(local_path)
 
 
 def run_one_project(p, ctx):

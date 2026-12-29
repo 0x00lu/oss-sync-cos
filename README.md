@@ -98,6 +98,9 @@ cp backup_sync.yaml.example backup_sync.yaml
 | endpoint                              | OSS 地域 endpoint，如 `oss-cn-hangzhou.aliyuncs.com` |
 | bucket                                | 源 bucket 名                                       |
 | prefix\_pattern                       | OSS 前缀生成规则，默认 `{db_server_ip}-{db_server_code}` |
+| download\_threads                     | 单文件分片下载线程数，默认 `4`；`1` 为单流下载                   |
+| multiget\_threshold\_mb               | 超过该大小（MB）才走分片下载，默认 `64`                        |
+| download\_part\_size\_mb              | 分片大小（MB），默认 `16`                                 |
 
 ### 3. tencent\_cos —— 目标端 COS（只写）
 
@@ -108,6 +111,8 @@ cp backup_sync.yaml.example backup_sync.yaml
 | secret\_id / secret\_key | 腾讯云密钥，子账号仅授 PutObject / HeadObject |
 | region                   | COS 地域，如 `ap-guangzhou`            |
 | bucket                   | 目标 bucket（含 APPID 后缀）              |
+| upload\_threads          | 单文件分片上传线程数，默认 `4`；`1` 为单流上传             |
+| part\_size\_mb           | 分片大小（MB），文件超过该值才分片，默认 `16`，几十 GB 建议 `16~32` |
 
 COS 落点 **key 与 OSS 源 key 完全一致，只有 bucket 不同**，例如：
 
@@ -170,6 +175,12 @@ OSS 源文件 key 拼接规则（可用 `backup.oss_key_pattern` 改）：
 熔断规则：**连续**失败（中间有成功会清零）达到阈值时判定为全局故障，剩余**白名单内**项目不再访问 OSS/COS，
 立即停止后续同步、钉钉发送熔断告警，并以退出码 `2` 结束；并发场景下已在执行的任务会跑完当前文件。
 白名单外的项目不计入熔断，仍按“跳过”记录日志。熔断日志会附带最近 3 条失败原因，便于直接定位。
+
+**吞吐调优**：总吞吐 ≈ 单文件速率 × 并发；出口带宽允许时直接加大 `concurrency`（如 `8`/`16`）。
+若加大并发后总耗时不再线性下降，说明瓶颈是单连接限速，改用分片并发：
+大文件走 `aliyun_oss.download_threads` 多线程分片下载 + `tencent_cos.upload_threads` 分片并发上传
+（片大小分别由 `download_part_size_mb` / `part_size_mb` 控制）。几十 GB 的文件建议
+`part_size_mb: 16~32`、上传线程 `4~8`，同时把 `concurrency` 降到 `2~4`，避免磁盘与内存叠加占用。
 
 `filename_pattern` 占位符：
 

@@ -22,6 +22,10 @@ aliyun_oss:
   # OSS 前缀生成规则：db_server_ip 即 PolarDB 实例域名
   # 例：pc-xxx.rwlb.rds.aliyuncs.com-polardb-03
   prefix_pattern: "{db_server_ip}-{db_server_code}"
+  # 大文件分片下载（断点续传），download_threads=1 表示单流下载
+  download_threads: 4              # 单文件分片下载线程数
+  multiget_threshold_mb: 64        # 超过该大小（MB）才启用分片下载
+  download_part_size_mb: 16        # 分片大小（MB）
 
 # ---------- 腾讯云 COS（目标，只写） ----------
 tencent_cos:
@@ -29,6 +33,8 @@ tencent_cos:
   secret_key: "xxxx"
   region: "ap-guangzhou"
   bucket: "your-cos-bucket-1250000000"  # COS 落点路径与 OSS 完全一致（仅 bucket 不同），无需另配前缀
+  upload_threads: 4                # 单文件分片上传线程数，1=单流上传
+  part_size_mb: 16                 # 分片大小（MB），文件超过该值才分片，几十 GB 建议 16~32
 
 # ---------- 线上数据库服务器白名单 ----------
 # 只有发布表 db_server_ip 命中下面任一项，才参与同步
